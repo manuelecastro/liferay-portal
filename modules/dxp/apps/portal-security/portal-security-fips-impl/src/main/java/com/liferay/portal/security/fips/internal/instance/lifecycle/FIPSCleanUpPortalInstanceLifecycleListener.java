@@ -9,11 +9,14 @@ import com.liferay.expando.kernel.model.ExpandoColumnConstants;
 import com.liferay.expando.kernel.model.ExpandoTable;
 import com.liferay.expando.kernel.service.ExpandoColumnLocalService;
 import com.liferay.expando.kernel.service.ExpandoTableLocalService;
+import com.liferay.petra.string.StringPool;
 import com.liferay.portal.instance.lifecycle.BasePortalInstanceLifecycleListener;
 import com.liferay.portal.instance.lifecycle.EveryNodeEveryStartup;
 import com.liferay.portal.instance.lifecycle.PortalInstanceLifecycleListener;
+import com.liferay.portal.kernel.cluster.ClusterMasterExecutorUtil;
 import com.liferay.portal.kernel.dao.orm.ActionableDynamicQuery;
 import com.liferay.portal.kernel.dao.orm.DynamicQuery;
+import com.liferay.portal.kernel.dao.orm.OrderFactoryUtil;
 import com.liferay.portal.kernel.dao.orm.Property;
 import com.liferay.portal.kernel.dao.orm.PropertyFactoryUtil;
 import com.liferay.portal.kernel.dao.orm.RestrictionsFactoryUtil;
@@ -22,15 +25,23 @@ import com.liferay.portal.kernel.model.Company;
 import com.liferay.portal.kernel.model.RememberMeToken;
 import com.liferay.portal.kernel.model.Ticket;
 import com.liferay.portal.kernel.model.TicketConstants;
+import com.liferay.portal.kernel.model.User;
+import com.liferay.portal.kernel.model.UserConstants;
 import com.liferay.portal.kernel.security.fips.FIPSApplicationStateMachineUtil;
 import com.liferay.portal.kernel.security.fips.FIPSAuditEvent;
 import com.liferay.portal.kernel.security.fips.FIPSAuditUtil;
+import com.liferay.portal.kernel.security.fips.FIPSModeValidator;
+import com.liferay.portal.kernel.security.pwd.PasswordEncryptor;
 import com.liferay.portal.kernel.service.RememberMeTokenLocalService;
 import com.liferay.portal.kernel.service.TicketLocalService;
+import com.liferay.portal.kernel.service.UserLocalService;
 import com.liferay.portal.kernel.transaction.Propagation;
 import com.liferay.portal.kernel.transaction.TransactionCommitCallbackUtil;
 import com.liferay.portal.kernel.transaction.TransactionConfig;
 import com.liferay.portal.kernel.transaction.TransactionInvokerUtil;
+import com.liferay.portal.kernel.util.PwdGenerator;
+
+import java.util.List;
 
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Reference;
@@ -54,6 +65,10 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 			() -> {
 				try {
 					_deleteSignInTokens(company.getCompanyId());
+
+					if (ClusterMasterExecutorUtil.isMaster()) {
+						_hashPlaintextPasswords(company.getCompanyId());
+					}
 				}
 				catch (Throwable throwable) {
 					FIPSApplicationStateMachineUtil.error("Cleanup", throwable);
@@ -181,8 +196,74 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 		return false;
 	}
 
+	private void _hashPlaintextPasswords(long companyId) throws Throwable {
+		long lastUserId = 0;
+
+		while (true) {
+			long previousUserId = lastUserId;
+
+			lastUserId = TransactionInvokerUtil.invoke(
+				_transactionConfig,
+				() -> _hashPlaintextPasswords(companyId, previousUserId));
+
+			if (lastUserId == previousUserId) {
+				break;
+			}
+		}
+	}
+
+	private long _hashPlaintextPasswords(long companyId, long previousUserId)
+		throws PortalException {
+
+		DynamicQuery dynamicQuery = _userLocalService.dynamicQuery();
+
+		dynamicQuery.add(RestrictionsFactoryUtil.eq("companyId", companyId));
+		dynamicQuery.add(RestrictionsFactoryUtil.isNotNull("password"));
+		dynamicQuery.add(
+			RestrictionsFactoryUtil.or(
+				RestrictionsFactoryUtil.eq("passwordEncrypted", false),
+				RestrictionsFactoryUtil.like(
+					"password", _PASSWORD_PREFIX_NONE + StringPool.PERCENT)));
+		dynamicQuery.add(
+			RestrictionsFactoryUtil.ne("type", UserConstants.TYPE_GUEST));
+		dynamicQuery.add(RestrictionsFactoryUtil.gt("userId", previousUserId));
+		dynamicQuery.addOrder(OrderFactoryUtil.asc("userId"));
+
+		List<User> users = _userLocalService.dynamicQuery(
+			dynamicQuery, 0, _BATCH_SIZE);
+
+		if (users.isEmpty()) {
+			return previousUserId;
+		}
+
+		for (User user : users) {
+			String password = user.getPassword();
+
+			if (user.isPasswordEncrypted()) {
+				password = password.substring(_PASSWORD_PREFIX_NONE.length());
+			}
+
+			if (FIPSModeValidator.isNotAllowedPassword(password)) {
+				password = PwdGenerator.getPassword(20);
+			}
+
+			_userLocalService.updatePassword(
+				user.getUserId(), password, password, user.isPasswordReset(),
+				true);
+		}
+
+		User user = users.get(users.size() - 1);
+
+		return user.getUserId();
+	}
+
+	private static final int _BATCH_SIZE = 100;
+
 	private static final String _EXPANDO_COLUMN_NAME =
 		"fipsSignInTokensDeleted";
+
+	private static final String _PASSWORD_PREFIX_NONE =
+		"{" + PasswordEncryptor.TYPE_NONE + "}";
 
 	private static final TransactionConfig _transactionConfig =
 		TransactionConfig.Factory.create(
@@ -199,5 +280,8 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 
 	@Reference
 	private TicketLocalService _ticketLocalService;
+
+	@Reference
+	private UserLocalService _userLocalService;
 
 }
