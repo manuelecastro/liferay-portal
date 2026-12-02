@@ -22,6 +22,7 @@ import com.liferay.portal.kernel.dao.orm.PropertyFactoryUtil;
 import com.liferay.portal.kernel.dao.orm.RestrictionsFactoryUtil;
 import com.liferay.portal.kernel.exception.PortalException;
 import com.liferay.portal.kernel.model.Company;
+import com.liferay.portal.kernel.model.PasswordTracker;
 import com.liferay.portal.kernel.model.RememberMeToken;
 import com.liferay.portal.kernel.model.Ticket;
 import com.liferay.portal.kernel.model.TicketConstants;
@@ -32,6 +33,7 @@ import com.liferay.portal.kernel.security.fips.FIPSAuditEvent;
 import com.liferay.portal.kernel.security.fips.FIPSAuditUtil;
 import com.liferay.portal.kernel.security.fips.FIPSModeValidator;
 import com.liferay.portal.kernel.security.pwd.PasswordEncryptor;
+import com.liferay.portal.kernel.service.PasswordTrackerLocalService;
 import com.liferay.portal.kernel.service.RememberMeTokenLocalService;
 import com.liferay.portal.kernel.service.TicketLocalService;
 import com.liferay.portal.kernel.service.UserLocalService;
@@ -90,6 +92,25 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 		_expandoColumnLocalService.addColumn(
 			expandoTable.getTableId(), _EXPANDO_COLUMN_NAME,
 			ExpandoColumnConstants.BOOLEAN);
+	}
+
+	private void _deletePasswordTrackers(long companyId)
+		throws PortalException {
+
+		ActionableDynamicQuery actionableDynamicQuery =
+			_passwordTrackerLocalService.getActionableDynamicQuery();
+
+		actionableDynamicQuery.setAddCriteriaMethod(
+			dynamicQuery -> dynamicQuery.add(
+				RestrictionsFactoryUtil.like(
+					"password", _PASSWORD_PREFIX_NONE + StringPool.PERCENT)));
+		actionableDynamicQuery.setCompanyId(companyId);
+		actionableDynamicQuery.setPerformActionMethod(
+			(PasswordTracker passwordTracker) ->
+				_passwordTrackerLocalService.deletePasswordTracker(
+					passwordTracker));
+
+		actionableDynamicQuery.performActions();
 	}
 
 	private long _deleteRememberMeTokens(long companyId)
@@ -197,6 +218,14 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 	}
 
 	private void _hashPlaintextPasswords(long companyId) throws Throwable {
+		TransactionInvokerUtil.invoke(
+			_transactionConfig,
+			() -> {
+				_deletePasswordTrackers(companyId);
+
+				return null;
+			});
+
 		long lastUserId = 0;
 
 		while (true) {
@@ -274,6 +303,9 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 
 	@Reference
 	private ExpandoTableLocalService _expandoTableLocalService;
+
+	@Reference
+	private PasswordTrackerLocalService _passwordTrackerLocalService;
 
 	@Reference
 	private RememberMeTokenLocalService _rememberMeTokenLocalService;
