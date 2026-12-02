@@ -44,6 +44,7 @@ import com.liferay.portal.kernel.transaction.TransactionInvokerUtil;
 import com.liferay.portal.kernel.util.PwdGenerator;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Reference;
@@ -94,7 +95,7 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 			ExpandoColumnConstants.BOOLEAN);
 	}
 
-	private void _deletePasswordTrackers(long companyId)
+	private long _deletePasswordTrackers(long companyId)
 		throws PortalException {
 
 		ActionableDynamicQuery actionableDynamicQuery =
@@ -110,7 +111,11 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 				_passwordTrackerLocalService.deletePasswordTracker(
 					passwordTracker));
 
+		long passwordTrackersCount = actionableDynamicQuery.performCount();
+
 		actionableDynamicQuery.performActions();
+
+		return passwordTrackersCount;
 	}
 
 	private long _deleteRememberMeTokens(long companyId)
@@ -218,13 +223,11 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 	}
 
 	private void _hashPlaintextPasswords(long companyId) throws Throwable {
-		TransactionInvokerUtil.invoke(
-			_transactionConfig,
-			() -> {
-				_deletePasswordTrackers(companyId);
+		long deletedPasswordTrackersCount = TransactionInvokerUtil.invoke(
+			_transactionConfig, () -> _deletePasswordTrackers(companyId));
 
-				return null;
-			});
+		AtomicLong hashedPasswordsCount = new AtomicLong();
+		AtomicLong replacedPasswordsCount = new AtomicLong();
 
 		long lastUserId = 0;
 
@@ -233,15 +236,39 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 
 			lastUserId = TransactionInvokerUtil.invoke(
 				_transactionConfig,
-				() -> _hashPlaintextPasswords(companyId, previousUserId));
+				() -> _hashPlaintextPasswords(
+					companyId, hashedPasswordsCount, previousUserId,
+					replacedPasswordsCount));
 
 			if (lastUserId == previousUserId) {
 				break;
 			}
 		}
+
+		if ((deletedPasswordTrackersCount == 0) &&
+			(hashedPasswordsCount.get() == 0) &&
+			(replacedPasswordsCount.get() == 0)) {
+
+			return;
+		}
+
+		FIPSAuditEvent fipsAuditEvent = new FIPSAuditEvent(
+			"plaintext-passwords-hashed", FIPSAuditEvent.Severity.INFO);
+
+		fipsAuditEvent.put("company-id", companyId);
+		fipsAuditEvent.put(
+			"deleted-password-trackers-count", deletedPasswordTrackersCount);
+		fipsAuditEvent.put(
+			"hashed-passwords-count", hashedPasswordsCount.get());
+		fipsAuditEvent.put(
+			"replaced-passwords-count", replacedPasswordsCount.get());
+
+		FIPSAuditUtil.write(fipsAuditEvent);
 	}
 
-	private long _hashPlaintextPasswords(long companyId, long previousUserId)
+	private long _hashPlaintextPasswords(
+			long companyId, AtomicLong hashedPasswordsCount,
+			long previousUserId, AtomicLong replacedPasswordsCount)
 		throws PortalException {
 
 		DynamicQuery dynamicQuery = _userLocalService.dynamicQuery();
@@ -274,6 +301,11 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 
 			if (FIPSModeValidator.isNotAllowedPassword(password)) {
 				password = PwdGenerator.getPassword(20);
+
+				replacedPasswordsCount.incrementAndGet();
+			}
+			else {
+				hashedPasswordsCount.incrementAndGet();
 			}
 
 			_userLocalService.updatePassword(
