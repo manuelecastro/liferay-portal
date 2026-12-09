@@ -9,6 +9,7 @@ import com.liferay.petra.string.StringPool;
 import com.liferay.portal.kernel.dao.orm.ActionableDynamicQuery;
 import com.liferay.portal.kernel.dao.orm.DynamicQuery;
 import com.liferay.portal.kernel.dao.orm.OrderFactoryUtil;
+import com.liferay.portal.kernel.dao.orm.ProjectionFactoryUtil;
 import com.liferay.portal.kernel.dao.orm.RestrictionsFactoryUtil;
 import com.liferay.portal.kernel.exception.PortalException;
 import com.liferay.portal.kernel.model.PasswordTracker;
@@ -24,6 +25,7 @@ import com.liferay.portal.kernel.transaction.Propagation;
 import com.liferay.portal.kernel.transaction.TransactionConfig;
 import com.liferay.portal.kernel.transaction.TransactionInvokerUtil;
 import com.liferay.portal.kernel.util.PwdGenerator;
+import com.liferay.portal.kernel.util.StringUtil;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -48,41 +50,29 @@ public class PlaintextPasswordHasher {
 		AtomicLong hashedPasswordsCount = new AtomicLong();
 		AtomicLong replacedPasswordsCount = new AtomicLong();
 
-		long lastUserId = 0;
+		try {
+			long lastUserId = 0;
 
-		while (true) {
-			long previousUserId = lastUserId;
+			while (true) {
+				List<Long> userIds = _getUserIds(companyId, lastUserId);
 
-			lastUserId = TransactionInvokerUtil.invoke(
-				_transactionConfig,
-				() -> _hashPlaintextPasswords(
-					companyId, hashedPasswordsCount, previousUserId,
-					replacedPasswordsCount));
+				if (userIds.isEmpty()) {
+					break;
+				}
 
-			if (lastUserId == previousUserId) {
-				break;
+				for (long userId : userIds) {
+					_hashPlaintextPassword(
+						hashedPasswordsCount, replacedPasswordsCount, userId);
+				}
+
+				lastUserId = userIds.get(userIds.size() - 1);
 			}
 		}
-
-		if ((deletedPasswordTrackersCount == 0) &&
-			(hashedPasswordsCount.get() == 0) &&
-			(replacedPasswordsCount.get() == 0)) {
-
-			return;
+		finally {
+			_writeFIPSAuditEvent(
+				companyId, deletedPasswordTrackersCount,
+				hashedPasswordsCount.get(), replacedPasswordsCount.get());
 		}
-
-		FIPSAuditEvent fipsAuditEvent = new FIPSAuditEvent(
-			"plaintext-passwords-hashed", FIPSAuditEvent.Severity.INFO);
-
-		fipsAuditEvent.put("company-id", companyId);
-		fipsAuditEvent.put(
-			"deleted-password-trackers-count", deletedPasswordTrackersCount);
-		fipsAuditEvent.put(
-			"hashed-passwords-count", hashedPasswordsCount.get());
-		fipsAuditEvent.put(
-			"replaced-passwords-count", replacedPasswordsCount.get());
-
-		FIPSAuditUtil.write(fipsAuditEvent);
 	}
 
 	private long _deletePasswordTrackers(long companyId)
@@ -108,11 +98,25 @@ public class PlaintextPasswordHasher {
 		return passwordTrackersCount;
 	}
 
-	private long _hashPlaintextPasswords(
-			long companyId, AtomicLong hashedPasswordsCount,
-			long previousUserId, AtomicLong replacedPasswordsCount)
-		throws PortalException {
+	private String _getPlaintextPassword(User user) {
+		if (user == null) {
+			return null;
+		}
 
+		String password = user.getPassword();
+
+		if (!user.isPasswordEncrypted()) {
+			return password;
+		}
+
+		if (StringUtil.startsWith(password, _PASSWORD_PREFIX_NONE)) {
+			return password.substring(_PASSWORD_PREFIX_NONE.length());
+		}
+
+		return null;
+	}
+
+	private List<Long> _getUserIds(long companyId, long previousUserId) {
 		DynamicQuery dynamicQuery = _userLocalService.dynamicQuery();
 
 		dynamicQuery.add(RestrictionsFactoryUtil.eq("companyId", companyId));
@@ -126,38 +130,74 @@ public class PlaintextPasswordHasher {
 			RestrictionsFactoryUtil.ne("type", UserConstants.TYPE_GUEST));
 		dynamicQuery.add(RestrictionsFactoryUtil.gt("userId", previousUserId));
 		dynamicQuery.addOrder(OrderFactoryUtil.asc("userId"));
+		dynamicQuery.setProjection(ProjectionFactoryUtil.property("userId"));
 
-		List<User> users = _userLocalService.dynamicQuery(
-			dynamicQuery, 0, _BATCH_SIZE);
+		return _userLocalService.dynamicQuery(dynamicQuery, 0, _BATCH_SIZE);
+	}
 
-		if (users.isEmpty()) {
-			return previousUserId;
+	private void _hashPlaintextPassword(
+			AtomicLong hashedPasswordsCount, AtomicLong replacedPasswordsCount,
+			long userId)
+		throws PortalException {
+
+		try {
+			TransactionInvokerUtil.invoke(
+				_transactionConfig,
+				() -> {
+					User user = _userLocalService.fetchUser(userId);
+
+					String password = _getPlaintextPassword(user);
+
+					if (password == null) {
+
+						// Hashed after the query, by a sign-in for example
+
+						return null;
+					}
+
+					AtomicLong passwordsCount = hashedPasswordsCount;
+
+					if (FIPSModeValidator.isNotAllowedPassword(password)) {
+						password = PwdGenerator.getPassword(20);
+						passwordsCount = replacedPasswordsCount;
+					}
+
+					_userLocalService.updatePassword(
+						userId, password, password, user.isPasswordReset(),
+						true);
+
+					passwordsCount.incrementAndGet();
+
+					return null;
+				});
+		}
+		catch (Throwable throwable) {
+			throw new PortalException(
+				"Unable to hash the plaintext password of user " + userId,
+				throwable);
+		}
+	}
+
+	private void _writeFIPSAuditEvent(
+		long companyId, long deletedPasswordTrackersCount,
+		long hashedPasswordsCount, long replacedPasswordsCount) {
+
+		if ((deletedPasswordTrackersCount == 0) &&
+			(hashedPasswordsCount == 0) && (replacedPasswordsCount == 0)) {
+
+			return;
 		}
 
-		for (User user : users) {
-			String password = user.getPassword();
+		FIPSAuditEvent fipsAuditEvent = new FIPSAuditEvent(
+			"plaintext-passwords-hashed", FIPSAuditEvent.Severity.INFO);
 
-			if (user.isPasswordEncrypted()) {
-				password = password.substring(_PASSWORD_PREFIX_NONE.length());
-			}
+		fipsAuditEvent.put("company-id", companyId);
+		fipsAuditEvent.put(
+			"deleted-password-trackers-count", deletedPasswordTrackersCount);
+		fipsAuditEvent.put("hashed-passwords-count", hashedPasswordsCount);
+		fipsAuditEvent.put("replaced-passwords-count", replacedPasswordsCount);
 
-			if (FIPSModeValidator.isNotAllowedPassword(password)) {
-				password = PwdGenerator.getPassword(20);
-
-				replacedPasswordsCount.incrementAndGet();
-			}
-			else {
-				hashedPasswordsCount.incrementAndGet();
-			}
-
-			_userLocalService.updatePassword(
-				user.getUserId(), password, password, user.isPasswordReset(),
-				true);
-		}
-
-		User user = users.get(users.size() - 1);
-
-		return user.getUserId();
+		FIPSAuditUtil.write(fipsAuditEvent);
 	}
 
 	private static final int _BATCH_SIZE = 100;
