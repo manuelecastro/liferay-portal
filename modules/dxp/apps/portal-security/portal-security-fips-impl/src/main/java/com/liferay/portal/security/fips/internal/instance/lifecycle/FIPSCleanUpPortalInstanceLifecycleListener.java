@@ -66,7 +66,7 @@ public class FIPSCleanUpPortalInstanceLifecycleListener
 								_userLocalService);
 
 						plaintextPasswordHasher.hashPlaintextPasswords(
-							company.getCompanyId());
+							company.getCompanyId(), Long.MAX_VALUE);
 					}
 				}
 				catch (Throwable throwable) {

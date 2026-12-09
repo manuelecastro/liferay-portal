@@ -26,6 +26,7 @@ import com.liferay.portal.kernel.transaction.TransactionConfig;
 import com.liferay.portal.kernel.transaction.TransactionInvokerUtil;
 import com.liferay.portal.kernel.util.PwdGenerator;
 import com.liferay.portal.kernel.util.StringUtil;
+import com.liferay.portal.kernel.util.Validator;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -43,7 +44,14 @@ public class PlaintextPasswordHasher {
 		_userLocalService = userLocalService;
 	}
 
-	public void hashPlaintextPasswords(long companyId) throws Throwable {
+	public long getPlaintextPasswordsCount(long companyId) {
+		return _userLocalService.dynamicQueryCount(
+			_getPlaintextPasswordsDynamicQuery(companyId));
+	}
+
+	public void hashPlaintextPasswords(long companyId, long endTime)
+		throws Throwable {
+
 		long deletedPasswordTrackersCount = TransactionInvokerUtil.invoke(
 			_transactionConfig, () -> _deletePasswordTrackers(companyId));
 
@@ -53,7 +61,7 @@ public class PlaintextPasswordHasher {
 		try {
 			long lastUserId = 0;
 
-			while (true) {
+			while (System.currentTimeMillis() < endTime) {
 				List<Long> userIds = _getUserIds(companyId, lastUserId);
 
 				if (userIds.isEmpty()) {
@@ -116,7 +124,7 @@ public class PlaintextPasswordHasher {
 		return null;
 	}
 
-	private List<Long> _getUserIds(long companyId, long previousUserId) {
+	private DynamicQuery _getPlaintextPasswordsDynamicQuery(long companyId) {
 		DynamicQuery dynamicQuery = _userLocalService.dynamicQuery();
 
 		dynamicQuery.add(RestrictionsFactoryUtil.eq("companyId", companyId));
@@ -128,6 +136,14 @@ public class PlaintextPasswordHasher {
 					"password", _PASSWORD_PREFIX_NONE + StringPool.PERCENT)));
 		dynamicQuery.add(
 			RestrictionsFactoryUtil.ne("type", UserConstants.TYPE_GUEST));
+
+		return dynamicQuery;
+	}
+
+	private List<Long> _getUserIds(long companyId, long previousUserId) {
+		DynamicQuery dynamicQuery = _getPlaintextPasswordsDynamicQuery(
+			companyId);
+
 		dynamicQuery.add(RestrictionsFactoryUtil.gt("userId", previousUserId));
 		dynamicQuery.addOrder(OrderFactoryUtil.asc("userId"));
 		dynamicQuery.setProjection(ProjectionFactoryUtil.property("userId"));
@@ -157,7 +173,9 @@ public class PlaintextPasswordHasher {
 
 					AtomicLong passwordsCount = hashedPasswordsCount;
 
-					if (FIPSModeValidator.isNotAllowedPassword(password)) {
+					if (Validator.isNull(password) ||
+						FIPSModeValidator.isNotAllowedPassword(password)) {
+
 						password = PwdGenerator.getPassword(20);
 						passwordsCount = replacedPasswordsCount;
 					}
