@@ -205,6 +205,46 @@ public class FIPSModeValidator {
 		}
 	}
 
+	public static void validatePasswordsEncryptionAlgorithm(String algorithm) {
+		String upperCaseAlgorithm = StringUtil.toUpperCase(
+			GetterUtil.getString(algorithm));
+
+		if (!upperCaseAlgorithm.startsWith(PasswordEncryptor.TYPE_PBKDF2) ||
+			!upperCaseAlgorithm.contains("SHA256")) {
+
+			throw new SecurityException(
+				"Algorithm \"" + algorithm + "\" is not allowed in FIPS mode");
+		}
+
+		int keySize = _PASSWORDS_ENCRYPTION_ALGORITHM_KEY_SIZE_MIN;
+		int rounds = _PASSWORDS_ENCRYPTION_ALGORITHM_ROUNDS_MIN;
+
+		Matcher matcher = _pbkdf2Pattern.matcher(upperCaseAlgorithm);
+
+		if (matcher.matches()) {
+			keySize = GetterUtil.getInteger(
+				matcher.group(1), _PASSWORDS_ENCRYPTION_ALGORITHM_KEY_SIZE_MIN);
+			rounds = GetterUtil.getInteger(
+				matcher.group(2), _PASSWORDS_ENCRYPTION_ALGORITHM_ROUNDS_MIN);
+		}
+
+		if (keySize < _PASSWORDS_ENCRYPTION_ALGORITHM_KEY_SIZE_MIN) {
+			throw new SecurityException(
+				StringBundler.concat(
+					"PBKDF2 output length ", keySize,
+					" bits is below the minimum allowed value of ",
+					_PASSWORDS_ENCRYPTION_ALGORITHM_KEY_SIZE_MIN, " bits"));
+		}
+
+		if (rounds < _PASSWORDS_ENCRYPTION_ALGORITHM_ROUNDS_MIN) {
+			throw new SecurityException(
+				StringBundler.concat(
+					"PBKDF2 iteration count ", rounds,
+					" is below the minimum allowed value of ",
+					_PASSWORDS_ENCRYPTION_ALGORITHM_ROUNDS_MIN));
+		}
+	}
+
 	public static void validatePortalConfiguration() {
 		List<ValidationError> validationErrors = new ArrayList<>();
 
@@ -682,48 +722,6 @@ public class FIPSModeValidator {
 		}
 	}
 
-	private static void _validatePasswordsEncryptionAlgorithm(
-		String algorithm) {
-
-		String upperCaseAlgorithm = StringUtil.toUpperCase(
-			GetterUtil.getString(algorithm));
-
-		if (!upperCaseAlgorithm.startsWith(PasswordEncryptor.TYPE_PBKDF2) ||
-			!upperCaseAlgorithm.contains("SHA256")) {
-
-			throw new SecurityException(
-				"Algorithm \"" + algorithm + "\" is not allowed in FIPS mode");
-		}
-
-		int keySize = _PASSWORDS_ENCRYPTION_ALGORITHM_KEY_SIZE_MIN;
-		int rounds = _PASSWORDS_ENCRYPTION_ALGORITHM_ROUNDS_MIN;
-
-		Matcher matcher = _pbkdf2Pattern.matcher(upperCaseAlgorithm);
-
-		if (matcher.matches()) {
-			keySize = GetterUtil.getInteger(
-				matcher.group(1), _PASSWORDS_ENCRYPTION_ALGORITHM_KEY_SIZE_MIN);
-			rounds = GetterUtil.getInteger(
-				matcher.group(2), _PASSWORDS_ENCRYPTION_ALGORITHM_ROUNDS_MIN);
-		}
-
-		if (keySize < _PASSWORDS_ENCRYPTION_ALGORITHM_KEY_SIZE_MIN) {
-			throw new SecurityException(
-				StringBundler.concat(
-					"PBKDF2 output length ", keySize,
-					" bits is below the minimum allowed value of ",
-					_PASSWORDS_ENCRYPTION_ALGORITHM_KEY_SIZE_MIN, " bits"));
-		}
-
-		if (rounds < _PASSWORDS_ENCRYPTION_ALGORITHM_ROUNDS_MIN) {
-			throw new SecurityException(
-				StringBundler.concat(
-					"PBKDF2 iteration count ", rounds,
-					" is below the minimum allowed value of ",
-					_PASSWORDS_ENCRYPTION_ALGORITHM_ROUNDS_MIN));
-		}
-	}
-
 	private static void _validatePortalProperties(
 		List<ValidationError> validationErrors) {
 
@@ -751,7 +749,7 @@ public class FIPSModeValidator {
 				PropsValues.PASSWORDS_DEFAULT_POLICY_MIN_LENGTH),
 			validationErrors, ValidationErrorType.PASSWORDS);
 		_validate(
-			() -> _validatePasswordsEncryptionAlgorithm(
+			() -> validatePasswordsEncryptionAlgorithm(
 				PropsUtil.get(PropsKeys.PASSWORDS_ENCRYPTION_ALGORITHM)),
 			validationErrors, ValidationErrorType.PASSWORDS);
 		_validate(
