@@ -6,16 +6,28 @@
 package com.liferay.portal.security.fips.test.util;
 
 import com.liferay.osgi.util.ServiceTrackerFactory;
+import com.liferay.petra.function.transform.TransformUtil;
 import com.liferay.petra.lang.SafeCloseable;
 import com.liferay.petra.reflect.ReflectionUtil;
 import com.liferay.petra.string.StringBundler;
 import com.liferay.portal.instance.lifecycle.PortalInstanceLifecycleListener;
+import com.liferay.portal.kernel.dao.orm.ActionableDynamicQuery;
+import com.liferay.portal.kernel.json.JSONObject;
 import com.liferay.portal.kernel.model.Company;
+import com.liferay.portal.kernel.model.User;
+import com.liferay.portal.kernel.module.util.BundleUtil;
 import com.liferay.portal.kernel.module.util.SystemBundleUtil;
+import com.liferay.portal.kernel.service.UserLocalServiceUtil;
 import com.liferay.portal.kernel.test.util.BundleContextTestUtil;
+import com.liferay.portal.kernel.test.util.FIPSModeTestUtil;
 import com.liferay.portal.kernel.test.util.PropsValuesTestUtil;
 import com.liferay.portal.kernel.util.ArrayUtil;
 
+import java.lang.reflect.Constructor;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeoutException;
 
 import org.osgi.framework.Bundle;
@@ -30,6 +42,22 @@ import org.osgi.util.tracker.ServiceTracker;
  * @author Lucas Miranda
  */
 public class FIPSTestUtil {
+
+	public static PortalInstanceLifecycleListener
+			createFIPSMigrationPortalInstanceLifecycleListener()
+		throws Exception {
+
+		Bundle bundle = BundleUtil.getBundle(
+			BundleContextTestUtil.getBundleContext(FIPSTestUtil.class),
+			"com.liferay.portal.security.fips.impl");
+
+		Class<?> clazz = bundle.loadClass(
+			_CLASS_NAME_FIPS_MIGRATION_PORTAL_INSTANCE_LIFECYCLE_LISTENER);
+
+		Constructor<?> constructor = clazz.getConstructor();
+
+		return (PortalInstanceLifecycleListener)constructor.newInstance();
+	}
 
 	public static SafeCloseable enableFIPSModeWithSafeCloseable()
 		throws Exception {
@@ -50,6 +78,27 @@ public class FIPSTestUtil {
 				safeCloseable.close();
 			}
 		};
+	}
+
+	public static List<JSONObject> getAuditLogFieldsJSONObjects(
+			long companyId, String eventType)
+		throws Exception {
+
+		return TransformUtil.transform(
+			FIPSModeTestUtil.getAuditLogJSONObjects(),
+			jsonObject -> {
+				JSONObject fieldsJSONObject = jsonObject.getJSONObject(
+					"fields");
+
+				if (!Objects.equals(
+						jsonObject.getString("event-type"), eventType) ||
+					(fieldsJSONObject.getLong("company-id") != companyId)) {
+
+					return null;
+				}
+
+				return fieldsJSONObject;
+			});
 	}
 
 	public static void portalInstanceRegistered(Company company)
@@ -87,6 +136,44 @@ public class FIPSTestUtil {
 		}
 	}
 
+	public static SafeCloseable swapPasswordsWithSafeCloseable(long companyId)
+		throws Exception {
+
+		List<User> users = new ArrayList<>();
+
+		ActionableDynamicQuery actionableDynamicQuery =
+			UserLocalServiceUtil.getActionableDynamicQuery();
+
+		actionableDynamicQuery.setCompanyId(companyId);
+		actionableDynamicQuery.setPerformActionMethod(
+			(User user) -> {
+				if (user.isGuestUser()) {
+					return;
+				}
+
+				users.add((User)user.clone());
+
+				user.setPassword("{}");
+				user.setPasswordEncrypted(true);
+
+				UserLocalServiceUtil.updateUser(user);
+			});
+
+		actionableDynamicQuery.performActions();
+
+		return () -> {
+			for (User user : users) {
+				User currentUser = UserLocalServiceUtil.fetchUser(
+					user.getUserId());
+
+				currentUser.setPassword(user.getPassword());
+				currentUser.setPasswordEncrypted(user.isPasswordEncrypted());
+
+				UserLocalServiceUtil.updateUser(currentUser);
+			}
+		};
+	}
+
 	private static void _setGatedComponentsEnabled(boolean enabled)
 		throws Exception {
 
@@ -117,7 +204,11 @@ public class FIPSTestUtil {
 					serviceComponentRuntime.getComponentDescriptionDTOs(
 						bundle)) {
 
-				if (componentDescriptionDTO.defaultEnabled) {
+				if (componentDescriptionDTO.defaultEnabled ||
+					Objects.equals(
+						componentDescriptionDTO.name,
+						_CLASS_NAME_FIPS_MIGRATION_PORTAL_INSTANCE_LIFECYCLE_LISTENER)) {
+
 					continue;
 				}
 
@@ -141,5 +232,10 @@ public class FIPSTestUtil {
 		"com.liferay.portal.security.fips.impl",
 		"com.liferay.portal.security.fips.web"
 	};
+
+	private static final String
+		_CLASS_NAME_FIPS_MIGRATION_PORTAL_INSTANCE_LIFECYCLE_LISTENER =
+			"com.liferay.portal.security.fips.internal.instance.lifecycle." +
+				"FIPSMigrationPortalInstanceLifecycleListener";
 
 }
